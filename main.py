@@ -50,6 +50,8 @@ http = requests.Session()
 http.headers.update({"User-Agent": "CRT-KING-AI-STRICT/3.0"})
 last_alert = {}
 telegram_update_id = 0
+telegram_conflict_until = 0
+telegram_poll_lock = threading.Lock()
 scan_status = "Starting"
 last_scan_time = "Not scanned yet"
 last_scan_alerts = 0
@@ -84,52 +86,117 @@ def telegram_send(text, chat_id=None):
 
 
 def poll_telegram_commands():
-    global telegram_update_id
-    response = http.get(
-        f"https://api.telegram.org/bot{TOKEN}/getUpdates",
-        params={"offset": telegram_update_id + 1, "timeout": 1},
-        timeout=5
-    )
-    if not response.ok:
-        log.warning("Telegram getUpdates failed: %s", response.text[:200])
+    """
+    Long-poll Telegram updates from ONE process only.
+    A 409 response means another getUpdates consumer is active; back off rather
+    than repeatedly hammering Telegram. This code cannot coordinate two
+    separate Railway replicas, so set the service replica count to one.
+    """
+    global telegram_update_id, telegram_conflict_until
+
+    now = time.time()
+    if now < telegram_conflict_until:
         return
 
-    for update in response.json().get("result", []):
-        telegram_update_id = max(telegram_update_id, update.get("update_id", 0))
-        message = update.get("message") or update.get("edited_message") or {}
-        command_parts = (message.get("text") or "").strip().split()
-        if not command_parts:
-            continue
+    if not telegram_poll_lock.acquire(blocking=False):
+        return
 
-        chat = str(message.get("chat", {}).get("id", ""))
-        command = command_parts[0].split("@")[0].lower()
+    try:
+        response = http.get(
+            f"https://api.telegram.org/bot{TOKEN}/getUpdates",
+            params={
+                "offset": telegram_update_id + 1,
+                "timeout": 2,
+                "allowed_updates": ["message", "edited_message"]
+            },
+            timeout=6
+        )
 
-        if command in ("/start", "/help"):
-            telegram_send(
-                "👑 CRT KING AI — STRICT MODE\n\n"
-                "/start - Start\n/help - Help\n/status - Scanner status\n/diagnostic - Signal rules\n/backtest - 12-month 15m backtest + CSV\n\n"
-                "4H = context only (not mandatory alignment)\n"
-                "1H = directional structure bias\n"
-                "5m + 15m = independent entry setups\n"
-                "Strict confirmations only; otherwise WAIT.\n"
-                "READ-ONLY: no orders are placed.",
-                chat
+        if response.status_code == 409:
+            # Avoid repeated warning spam. Resolve the second poller in Railway.
+            telegram_conflict_until = time.time() + 30
+            log.error(
+                "Telegram 409 Conflict: another process is polling this bot token. "
+                "Stop duplicate Railway deployments/replicas or other polling scripts."
             )
-        elif command == "/backtest":
-            threading.Thread(target=run_backtest, args=(chat,), daemon=True).start()
-        elif command == "/diagnostic":
-            telegram_send("🔎 DIAGNOSTIC\nScanner checks both 5m and 15m entry timeframes.\nSignal gates: 1H structure bias + entry-TF liquidity sweep + BOS/CHoCH + OB/FVG retest + candle confirmation + Premium/Discount.\n4H is informational only. Use /status for runtime status.", chat)
-        elif command == "/status":
-            telegram_send(
-                "👑 CRT KING AI STATUS\n"
-                f"Status: {scan_status}\n"
-                f"Last scan: {last_scan_time}\n"
-                f"Alerts last scan: {last_scan_alerts}\n"
-                f"Top markets: {TOP_N} OKX USDT swaps\n"
-                "Timeframes: 4H / 1H / 5m / 15m\n"
-                "Mode: STRICT | READ-ONLY",
-                chat
+            return
+
+        if not response.ok:
+            log.warning(
+                "Telegram getUpdates failed (%s): %s",
+                response.status_code, response.text[:200]
             )
+            return
+
+        payload = response.json()
+        if not payload.get("ok"):
+            log.warning("Telegram getUpdates returned not-ok: %s", str(payload)[:250])
+            return
+
+        for update in payload.get("result", []):
+            telegram_update_id = max(telegram_update_id, update.get("update_id", 0))
+            message = update.get("message") or update.get("edited_message") or {}
+            command_parts = (message.get("text") or "").strip().split()
+            if not command_parts:
+                continue
+
+            chat = str(message.get("chat", {}).get("id", ""))
+            command = command_parts[0].split("@")[0].lower()
+
+            if command in ("/start", "/help"):
+                telegram_send(
+                    "👑 CRT KING AI — ICT / SMC STRICT MODE\n\n"
+                    "/start - Start\n/help - Help\n/status - Scanner status\n"
+                    "/diagnostic - Signal rules\n/backtest - 12-month 15m historical backtest + CSV\n\n"
+                    "4H = context only; alignment is NOT mandatory\n"
+                    "1H = directional market structure bias\n"
+                    "5m + 15m = independent entry setups\n"
+                    "Core sequence: liquidity sweep → BOS/CHoCH → OB/FVG retest → candle confirmation\n"
+                    "If confirmation is incomplete, the bot waits.\n"
+                    "READ-ONLY: no orders are placed.",
+                    chat
+                )
+
+            elif command == "/diagnostic":
+                telegram_send(
+                    "🔎 CRT KING AI — DIAGNOSTIC RULES\n\n"
+                    "1H structure bias must agree with the setup direction.\n"
+                    "4H is context only (not a hard filter).\n"
+                    "Entry timeframe (5m or 15m):\n"
+                    "1. Recent liquidity sweep\n"
+                    "2. BOS / CHoCH after the sweep\n"
+                    "3. Current candle retests aligned OB or FVG\n"
+                    "4. Candle closes in the trade direction\n"
+                    "5. Long in Discount / Short in Premium\n\n"
+                    "The sweep, shift and retest may occur across several recent "
+                    "closed candles; they do not need to happen on one candle.\n"
+                    "No EMA/RSI scoring. No orders are placed.",
+                    chat
+                )
+
+            elif command == "/status":
+                telegram_send(
+                    "👑 CRT KING AI STATUS\n"
+                    f"Status: {scan_status}\n"
+                    f"Last scan: {last_scan_time}\n"
+                    f"Alerts last scan: {last_scan_alerts}\n"
+                    f"Top markets: {TOP_N} OKX USDT swaps\n"
+                    "Timeframes: 4H context / 1H bias / 5m + 15m entries\n"
+                    "Mode: ICT/SMC STRICT | READ-ONLY",
+                    chat
+                )
+
+            elif command == "/backtest":
+                threading.Thread(
+                    target=run_backtest, args=(chat,), daemon=True
+                ).start()
+
+    except requests.RequestException as exc:
+        log.warning("Telegram polling network error: %s", str(exc)[:200])
+    except Exception:
+        log.exception("Telegram command polling error")
+    finally:
+        telegram_poll_lock.release()
 
 
 # -------------------- MARKET DATA --------------------
@@ -413,86 +480,180 @@ def ema_bias(candles):
 
 # -------------------- ICT / SMC SETUP ENGINE --------------------
 def evaluate_market(instrument, candles_4h, candles_1h, candles_entry, entry_tf="15m"):
-    """ICT/SMC-only setup. 1H structure is directional bias; 4H is context only."""
-    if min(len(candles_1h), len(candles_entry)) < 60:
-        return None
+    """
+    Sequence-based ICT/SMC evaluator.
+
+    Requirements:
+    - 1H market structure bias aligns with direction.
+    - 4H is informational only; it never blocks a trade.
+    - Recent entry-TF liquidity sweep, followed by BOS/CHoCH.
+    - Latest candle retests a matching OB or FVG and closes directionally.
+    - Longs must be in Discount; shorts must be in Premium.
+
+    Unlike the previous same-candle logic, sweep and structure shift can occur
+    on earlier closed candles, with the current candle providing the retest.
+    """
+    if len(candles_1h) < 60 or len(candles_entry) < 60:
+        return {"direction": "WAIT"}
+
     s1 = structure_analysis(candles_1h)
     se = structure_analysis(candles_entry)
     atr_e = average_true_range(candles_entry)
     atr_1h = average_true_range(candles_1h)
-    if not all((s1, se, atr_e, atr_1h)):
-        return None
+
+    if not s1 or not se or not atr_e or not atr_1h:
+        return {"direction": "WAIT"}
+
     s4 = structure_analysis(candles_4h) if len(candles_4h) >= 60 else None
     bias_1h = s1["bias"]
     bias_4h = s4["bias"] if s4 else "Unavailable"
+
+    # The latest candle is the retest/confirmation candle.
     last = candles_entry[-1]
-    sweep_info = detect_liquidity_sweep(candles_entry, se, atr_e)
-    sweep_1h = detect_liquidity_sweep(candles_1h, s1, atr_1h)
+    prior = candles_entry[:-1]
+    if len(prior) < 20:
+        return {"direction": "WAIT"}
+
+    # Detect a sweep in the recent closed-candle window. A sweep is not
+    # required to be on the same candle as the structure break/retest.
+    recent_window = candles_entry[-9:]
+    sweep_index = None
+    sweep_label = "None"
+    sweep_detail = None
+
+    for idx in range(len(recent_window) - 2, -1, -1):
+        prefix_end = len(candles_entry) - len(recent_window) + idx + 1
+        prefix = candles_entry[:prefix_end]
+        if len(prefix) < 35:
+            continue
+        local_structure = structure_analysis(prefix)
+        local_atr = average_true_range(prefix)
+        if not local_structure or not local_atr:
+            continue
+        sweep = detect_liquidity_sweep(prefix, local_structure, local_atr)
+        if sweep["label"] != "None":
+            sweep_index = prefix_end - 1
+            sweep_label = sweep["label"]
+            sweep_detail = sweep
+            break
+
+    # Fallback to latest candle sweep, if no earlier one was found.
+    if sweep_detail is None:
+        sweep_detail = detect_liquidity_sweep(candles_entry, se, atr_e)
+        if sweep_detail["label"] != "None":
+            sweep_index = len(candles_entry) - 1
+            sweep_label = sweep_detail["label"]
+
     fvg = detect_fvg_zone(candles_entry, atr_e)
     ob = detect_order_block(candles_entry, se, atr_e)
     fvg_1h = detect_fvg_zone(candles_1h, atr_1h)
     ob_1h = detect_order_block(candles_1h, s1, atr_1h)
+
     pd_location, dealing_low, dealing_high, midpoint = premium_discount(candles_entry)
     crt_high = max(x["high"] for x in candles_entry[-5:-1])
     crt_low = min(x["low"] for x in candles_entry[-5:-1])
 
+    # Check for a directional structure break after the sweep.
+    # The structure_analysis helper reports the latest BOS/CHoCH.
+    shift_index = len(candles_entry) - 1
+    shift_direction = (
+        se["choch"] if se["choch"] != "None" else se["bos"]
+    )
+
     for direction in ("Bullish", "Bearish"):
         is_long = direction == "Bullish"
+
         if bias_1h != direction:
             continue
+
         expected_sweep = "Sell-side" if is_long else "Buy-side"
         expected_location = "Discount" if is_long else "Premium"
-        shift = (se["choch"] == direction or se["bos"] == direction)
-        sweep_ok = sweep_info["label"] == expected_sweep
-        candle_ok = last["close"] > last["open"] if is_long else last["close"] < last["open"]
-        ob_ok = zone_retest(last, ob, direction)
-        fvg_ok = bool(fvg and fvg[0] == direction and last["low"] <= fvg[2] and last["high"] >= fvg[1])
-        location_ok = pd_location == expected_location
-        # Require the core sequence: 1H bias + entry-TF sweep + structure shift +
-        # at least one aligned OB/FVG retest + confirming candle.
-        if not (shift and sweep_ok and (ob_ok or fvg_ok) and candle_ok and location_ok):
+
+        if sweep_label != expected_sweep or sweep_index is None:
             continue
+        if shift_direction != direction or shift_index <= sweep_index:
+            # If sweep and shift are reported on the same final candle, permit
+            # only when the latest candle itself shows the directional close.
+            if not (shift_index == sweep_index and
+                    ((is_long and last["close"] > last["open"]) or
+                     ((not is_long) and last["close"] < last["open"]))):
+                continue
+
+        candle_ok = (
+            last["close"] > last["open"] if is_long
+            else last["close"] < last["open"]
+        )
+        ob_ok = zone_retest(last, ob, direction)
+        fvg_ok = bool(
+            fvg and fvg[0] == direction
+            and last["low"] <= fvg[2]
+            and last["high"] >= fvg[1]
+            and candle_ok
+        )
+        location_ok = pd_location == expected_location
+
+        if not (candle_ok and (ob_ok or fvg_ok) and location_ok):
+            continue
+
         entry = last["close"]
         if is_long:
-            zone_low = ob[1] if ob_ok and ob else (fvg[1] if fvg_ok and fvg else last["low"])
+            zone_low = ob[1] if ob_ok and ob else (
+                fvg[1] if fvg_ok and fvg else last["low"]
+            )
             stop = min(last["low"], zone_low) - atr_e * 0.20
             risk = entry - stop
             targets = [entry + risk * r for r in (1, 2, 3)]
         else:
-            zone_high = ob[2] if ob_ok and ob else (fvg[2] if fvg_ok and fvg else last["high"])
+            zone_high = ob[2] if ob_ok and ob else (
+                fvg[2] if fvg_ok and fvg else last["high"]
+            )
             stop = max(last["high"], zone_high) + atr_e * 0.20
             risk = stop - entry
             targets = [entry - risk * r for r in (1, 2, 3)]
+
         if risk <= 0:
             continue
+
         checks = [
             "1H market structure bias aligned",
-            f"{entry_tf} liquidity sweep ({expected_sweep})",
-            f"{entry_tf} BOS / CHoCH",
-            f"{entry_tf} " + ("OB retest" if ob_ok else "FVG retest"),
-            f"{entry_tf} candle confirmation",
+            f"{entry_tf} recent {expected_sweep} liquidity sweep",
+            f"{entry_tf} BOS / CHoCH confirmation",
+            f"{entry_tf} " + ("Order Block retest" if ob_ok else "Fair Value Gap retest"),
+            f"{entry_tf} directional candle confirmation",
             "Premium / Discount location aligned"
         ]
+
         return {
             "direction": "LONG" if is_long else "SHORT",
             "trade_type": "SWING TRADE" if entry_tf == "15m" else "SCALPING TRADE",
-            "entry_tf": entry_tf, "instrument": instrument,
-            "entry": entry, "stop": stop, "targets": targets,
+            "entry_tf": entry_tf,
+            "instrument": instrument,
+            "entry": entry,
+            "stop": stop,
+            "targets": targets,
             "risk_reward": "1:1 / 1:2 / 1:3",
-            "bias_4h": bias_4h, "bias_1h": bias_1h,
-            "structure_4h": s4 or {"bias":"Unavailable","bos":"N/A","choch":"N/A"},
-            "structure_1h": s1, "structure_entry": se,
-            "sweep": sweep_info["label"], "liquidity_1h": sweep_1h,
-            "liquidity_entry": sweep_info, "ob": ob, "ob_1h": ob_1h,
-            "fvg": fvg, "fvg_1h": fvg_1h,
-            "crt_high": crt_high, "crt_low": crt_low,
-            "pd_location": pd_location, "dealing_low": dealing_low,
-            "dealing_high": dealing_high, "midpoint": midpoint,
+            "bias_4h": bias_4h,
+            "bias_1h": bias_1h,
+            "structure_4h": s4 or {"bias": "Unavailable", "bos": "N/A", "choch": "N/A"},
+            "structure_1h": s1,
+            "structure_entry": se,
+            "sweep": sweep_label,
+            "liquidity_1h": detect_liquidity_sweep(candles_1h, s1, atr_1h),
+            "liquidity_entry": sweep_detail,
+            "ob": ob,
+            "ob_1h": ob_1h,
+            "fvg": fvg,
+            "fvg_1h": fvg_1h,
+            "crt_high": crt_high,
+            "crt_low": crt_low,
+            "pd_location": pd_location,
+            "dealing_low": dealing_low,
+            "dealing_high": dealing_high,
+            "midpoint": midpoint,
             "checks": checks
         }
+
     return {"direction": "WAIT"}
-
-
 
 
 # -------------------- 12-MONTH HISTORICAL BACKTEST --------------------
@@ -559,7 +720,7 @@ def candle_duration_ms(timeframe):
 
 def simulate_trade(candles, signal_index, signal):
     """
-    Enter at the next 15m candle open. Split exits equally at 1R/2R/3R.
+    Enter at the next candle open on the backtested entry timeframe. Split exits equally at 1R/2R/3R.
     If SL and a target are touched in the same candle, count SL first.
     """
     if signal_index + 1 >= len(candles):
@@ -585,7 +746,6 @@ def simulate_trade(candles, signal_index, signal):
     exit_index = None
     exit_reason = "OPEN"
     entry_fill = raw_entry * (1 + BACKTEST_SLIPPAGE if direction == "LONG" else 1 - BACKTEST_SLIPPAGE)
-    entry_fee_pct = BACKTEST_FEE_RATE
 
     for j in range(signal_index + 1, len(candles)):
         bar = candles[j]
@@ -678,10 +838,10 @@ def run_backtest(chat_id):
 
     try:
         telegram_send(
-            "👑 CRT KING AI — 12 MONTH BACKTEST STARTED\n"
+            "👑 CRT KING AI — 12 MONTH 15m BACKTEST STARTED\n"
             f"Period: last {BACKTEST_MONTHS} months\n"
             f"Markets: top {BACKTEST_SYMBOLS} OKX USDT perpetuals by 24h volume\n"
-            "Backtest timeframe: 15m entries with 1H bias + 4H context\n"
+            "Backtest timeframe: 15m entries with 1H bias + 4H context (5m live alerts are not included)\n"
             "Entry: next 15m candle open\n"
             "Fees/slippage included; conservative same-candle SL rule.\n"
             "This may take a while. No live orders are placed.",
@@ -785,7 +945,7 @@ def run_backtest(chat_id):
                 writer.writerow({k: trade.get(k, "") for k in fields})
 
         summary = (
-            "👑 CRT KING AI — 12 MONTH BACKTEST RESULT\n\n"
+            "👑 CRT KING AI — 12 MONTH 15m BACKTEST RESULT\n\n"
             f"Period: {start_dt.date()} to {end_dt.date()} UTC\n"
             f"Markets tested: {len(symbols)} selected | completed trades: {total}\n"
             f"Win rate: {win_rate:.2f}% ({len(wins)} wins / {len(losses)} losses)\n"
@@ -924,3 +1084,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
